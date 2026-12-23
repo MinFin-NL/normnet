@@ -30,6 +30,24 @@ variables:
     value: rg-foundry-inno-d
   - name: LOCATION
     value: westeurope
+  # The first deployment, in its own environment. Still in use, because the
+  # platform environment is not reachable from everywhere. It gets no new code
+  # from here; it is only kept at the right size and cleaned up.
+  - name: OLD_APP
+    value: ca-normnet-inno-d
+  - name: OLD_RESOURCE_GROUP
+    value: rg-normnet-inno-d
+  - name: OLD_ACR_LOGIN_SERVER
+    value: acrnormnetinnod.azurecr.io
+  # Size of both apps. Peaks over 30 days: 0.014 cores and 250 MB.
+  - name: APP_CPU
+    value: "0.25"
+  - name: APP_MEMORY
+    value: 0.5Gi
+  # Previous revisions kept for rollback, next to the active one. Their images
+  # are kept with them.
+  - name: KEEP_INACTIVE_REVISIONS
+    value: 2
 
 stages:
   - stage: Build
@@ -173,6 +191,8 @@ stages:
               IDENTITY_ID: $(IDENTITY_ID)
               IDENTITY_CLIENT_ID: $(IDENTITY_CLIENT_ID)
               AZURE_OPENAI_ENDPOINT: $(AZURE_OPENAI_ENDPOINT)
+              APP_CPU: $(APP_CPU)
+              APP_MEMORY: $(APP_MEMORY)
             inputs:
               azureSubscription: $(AZURE_SERVICE_CONNECTION)
               scriptType: bash
@@ -203,6 +223,15 @@ stages:
                   APP_STATE=""
                 fi
 
+                # Passed to update as well as create, because create only ever
+                # runs once. Min 1: a run waits up to an hour at the human gate,
+                # in memory, and scaling to zero would lose it. Max 1: see the
+                # end of this script.
+                SIZE=(
+                  --cpu "$APP_CPU" --memory "$APP_MEMORY"
+                  --min-replicas 1 --max-replicas 1
+                )
+
                 if [ -n "$APP_STATE" ]; then
                   az containerapp secret set \
                     --name "$APP" \
@@ -228,8 +257,7 @@ stages:
                     --name "$APP" \
                     --resource-group "$RESOURCE_GROUP" \
                     --image "$ACR_LOGIN_SERVER/$APP_IMAGE:$IMAGE_TAG" \
-                    --min-replicas 1 \
-                    --max-replicas 1 \
+                    "${SIZE[@]}" \
                     --set-env-vars "${ENV_VARS[@]}" \
                     --output none
                 else
@@ -247,8 +275,7 @@ stages:
                     --secrets \
                       "openai-endpoint=${AZURE_OPENAI_ENDPOINT}" \
                     --env-vars "${ENV_VARS[@]}" \
-                    --cpu 0.5 --memory 1.0Gi \
-                    --min-replicas 1 --max-replicas 1 \
+                    "${SIZE[@]}" \
                     --output none
                 fi
 
@@ -257,3 +284,129 @@ stages:
                   --query "properties.configuration.ingress.fqdn" -o tsv)"
 
                 # A run lives in one replica's memory; /stream is pinned to it.
+
+          - task: AzureCLI@2
+            displayName: Size the old app
+            continueOnError: true
+            env:
+              OLD_APP: $(OLD_APP)
+              OLD_RESOURCE_GROUP: $(OLD_RESOURCE_GROUP)
+              APP_CPU: $(APP_CPU)
+              APP_MEMORY: $(APP_MEMORY)
+            inputs:
+              azureSubscription: $(AZURE_SERVICE_CONNECTION)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                # Only when it differs: a new revision restarts the app, which
+                # loses any run in progress.
+                CURRENT=$(az containerapp show \
+                  --name "$OLD_APP" --resource-group "$OLD_RESOURCE_GROUP" \
+                  --query "properties.template | join(' ', [to_string(containers[0].resources.cpu), containers[0].resources.memory, to_string(scale.minReplicas), to_string(scale.maxReplicas)])" \
+                  -o tsv)
+
+                if [ "$CURRENT" = "$APP_CPU $APP_MEMORY 1 1" ]; then
+                  echo "Already at $CURRENT."
+                else
+                  echo "Resizing from $CURRENT."
+                  az containerapp update \
+                    --name "$OLD_APP" --resource-group "$OLD_RESOURCE_GROUP" \
+                    --cpu "$APP_CPU" --memory "$APP_MEMORY" \
+                    --min-replicas 1 --max-replicas 1 \
+                    --output none
+                fi
+
+          - task: AzureCLI@2
+            displayName: Clean up old revisions and images
+            # The deploy is already live; a failed cleanup only marks the run.
+            continueOnError: true
+            env:
+              APP_IMAGE: $(APP_IMAGE)
+              APP: $(APP)
+              RESOURCE_GROUP: $(RESOURCE_GROUP)
+              ACR_LOGIN_SERVER: $(ACR_LOGIN_SERVER)
+              OLD_APP: $(OLD_APP)
+              OLD_RESOURCE_GROUP: $(OLD_RESOURCE_GROUP)
+              OLD_ACR_LOGIN_SERVER: $(OLD_ACR_LOGIN_SERVER)
+              KEEP_INACTIVE_REVISIONS: $(KEEP_INACTIVE_REVISIONS)
+            inputs:
+              azureSubscription: $(AZURE_SERVICE_CONNECTION)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                # clean_up <app> <resource group> <registry login server>
+                clean_up() {
+                  local app="$1" group="$2" server="$3"
+                  local registry="${server%%.*}"
+                  local app_id limit active previous images position=0 digest tags tag keep
+
+                  echo "== $app in $group"
+
+                  # Revisions cannot be deleted one by one; Container Apps drops
+                  # the oldest inactive ones above this limit (default 100). The
+                  # CLI has no flag for it, hence the PATCH. It does not create a
+                  # revision.
+                  app_id=$(az containerapp show --name "$app" --resource-group "$group" \
+                    --query id -o tsv)
+                  limit=$(az containerapp show --name "$app" --resource-group "$group" \
+                    --query properties.configuration.maxInactiveRevisions -o tsv)
+                  if [ "$limit" != "$KEEP_INACTIVE_REVISIONS" ]; then
+                    az rest --method patch \
+                      --url "https://management.azure.com${app_id}?api-version=2024-03-01" \
+                      --body "{\"properties\":{\"configuration\":{\"maxInactiveRevisions\":$KEEP_INACTIVE_REVISIONS}}}" \
+                      --output none
+                  fi
+
+                  # Images of the active and the kept revisions stay, whatever
+                  # their age. Chosen here rather than taken from what is left,
+                  # because the pruning above can lag behind.
+                  active=$(az containerapp revision list --all \
+                    --name "$app" --resource-group "$group" \
+                    --query "[?properties.active].properties.template.containers[].image" -o tsv)
+                  previous=$(az containerapp revision list --all \
+                    --name "$app" --resource-group "$group" \
+                    --query "reverse(sort_by([?!(properties.active)], &properties.createdTime))[:$KEEP_INACTIVE_REVISIONS].properties.template.containers[].image" -o tsv)
+                  if [ -z "$active" ]; then
+                    echo "##[error]No active revision found for $app; not deleting any image."
+                    return 1
+                  fi
+
+                  # This app's repository only; a registry can be shared. The type
+                  # filter skips Defender's scan reports and signatures, which are
+                  # untagged too; the registry deletes those with their image. An
+                  # untagged image is one whose tag was pushed again.
+                  images=$(az acr manifest list-metadata \
+                    --registry "$registry" --name "$APP_IMAGE" --orderby time_desc \
+                    --query "[?configMediaType=='application/vnd.docker.container.image.v1+json'].[digest, join(' ', tags || [''])]" \
+                    -o tsv --only-show-errors)
+
+                  while read -r digest tags; do
+                    [ -n "$digest" ] || continue
+                    keep=""
+                    if [ -n "$tags" ]; then
+                      position=$((position + 1))
+                      if [ "$position" -le "$((KEEP_INACTIVE_REVISIONS + 1))" ]; then keep=yes; fi
+                    fi
+                    for tag in $tags; do
+                      if [ "$tag" = "latest" ] ||
+                        grep -qxF "$server/$APP_IMAGE:$tag" <<< "$active"$'\n'"$previous"; then
+                        keep=yes
+                      fi
+                    done
+
+                    if [ -n "$keep" ]; then
+                      echo "Keeping  $digest $tags"
+                    else
+                      echo "Deleting $digest ${tags:-(untagged)}"
+                      az acr repository delete --name "$registry" \
+                        --image "$APP_IMAGE@$digest" --yes --output none < /dev/null
+                    fi
+                  done <<< "$images"
+                }
+
+                clean_up "$APP" "$RESOURCE_GROUP" "$ACR_LOGIN_SERVER"
+                clean_up "$OLD_APP" "$OLD_RESOURCE_GROUP" "$OLD_ACR_LOGIN_SERVER"
